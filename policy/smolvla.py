@@ -20,12 +20,21 @@ import time
 from pathlib import Path
 from typing import Any
 
-WEIGHTS_DIR = Path(os.environ.get("RC_WEIGHTS_DIR") or "/weights")
-# SmolVLA loads its SmolVLM2 backbone and tokenizer by hub id (config.json vlm_model_name). The judged run
-# is offline, so the model repo ships them as a hub cache. Point the cache there before huggingface_hub,
-# transformers or lerobot are imported (they read these variables at import time).
-if (WEIGHTS_DIR / "hub-cache").is_dir():
-    os.environ["HF_HUB_CACHE"] = str(WEIGHTS_DIR / "hub-cache")
+VLM_REPO = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
+
+
+def _weights_dir() -> Path:
+    return Path(os.environ.get("RC_WEIGHTS_DIR") or "/weights")
+
+
+def _use_bundled_hub_cache(weights: Path) -> None:
+    # Fallback only: load() also passes the backbone and tokenizer as local paths. huggingface_hub and
+    # transformers read HF_HUB_CACHE at import time, so set it as early as possible.
+    if (weights / "hub-cache").is_dir():
+        os.environ["HF_HUB_CACHE"] = str(weights / "hub-cache")
+
+
+_use_bundled_hub_cache(_weights_dir())
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
@@ -50,6 +59,20 @@ DEFAULT_GRIPPER = 1.0
 
 def _log(message: str) -> None:
     print(f"[rc-v0] {message}", flush=True)
+
+
+def _vlm_snapshot(weights: Path) -> Path:
+    """The bundled SmolVLM2 snapshot folder (config, weights, tokenizer, processor) inside the hub cache."""
+    repo = weights / "hub-cache" / ("models--" + VLM_REPO.replace("/", "--"))
+    ref = repo / "refs" / "main"
+    if ref.is_file():
+        folder = repo / "snapshots" / ref.read_text().strip()
+        if (folder / "config.json").is_file():
+            return folder
+    for folder in sorted((repo / "snapshots").glob("*")):
+        if (folder / "config.json").is_file():
+            return folder
+    raise RuntimeError(f"bundled {VLM_REPO} snapshot missing under {repo}")
 
 
 def _jpeg_chw(payload: Any) -> torch.Tensor:
@@ -103,21 +126,28 @@ class SmolVLAPolicy(Policy):
         from lerobot.policies.factory import make_pre_post_processors
         from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy as LeRobotSmolVLA
 
-        if not (WEIGHTS_DIR / "config.json").is_file():
-            raise RuntimeError(f"SmolVLA checkpoint missing: {WEIGHTS_DIR}/config.json")
+        weights = _weights_dir()
+        if not (weights / "config.json").is_file():
+            raise RuntimeError(f"SmolVLA checkpoint missing: {weights}/config.json")
+        _use_bundled_hub_cache(weights)
+        vlm = str(_vlm_snapshot(weights))
         started = time.monotonic()
-        source = str(WEIGHTS_DIR)
+        source = str(weights)
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        _log(f"loading SmolVLA from {source} on {device}; HF_HUB_CACHE={os.environ.get('HF_HUB_CACHE')}")
+        _log(f"loading SmolVLA from {source} on {device}; backbone and tokenizer from {vlm}")
         config = PreTrainedConfig.from_pretrained(source)
         config.device = device
+        config.vlm_model_name = vlm  # was the hub id; the run is offline
         self.policy = LeRobotSmolVLA.from_pretrained(source, config=config)
         self.policy.eval()
         # The saved preprocessor tokenizes `task` into observation.language.tokens, which select_action reads.
         self.preprocess, self.postprocess = make_pre_post_processors(
             self.policy.config,
             pretrained_path=source,
-            preprocessor_overrides={"device_processor": {"device": device}},
+            preprocessor_overrides={
+                "device_processor": {"device": device},
+                "tokenizer_processor": {"tokenizer_name": vlm},
+            },
         )
         self.policy.reset()
         self._episode: Any = None
